@@ -61,3 +61,35 @@ tr:last-child td { border-bottom: none; }
 .attempts { margin-bottom: 12px; }
 #takeovers { padding-left: 20px; }
 #takeovers li { margin: 4px 0; }
+
+.big-ok { font-size: 20px; font-weight: 700; color: var(--ok); }
+
+/* Work-volume / metrics panel */
+.work-panel { margin: 18px 0 10px; padding: 14px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.work-panel h2 { margin-top: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.metrics-link { font-size: 12px; font-weight: 400; color: var(--accent); text-decoration: none; border: 1px solid var(--line); padding: 2px 8px; border-radius: 10px; }
+.metrics-link:hover { border-color: var(--accent); }
+.unsettled-badge { font-size: 12px; font-weight: 400; padding: 2px 10px; border-radius: 10px; }
+.unsettled-badge.closed { background: rgba(62, 207, 142, .15); color: var(--ok); }
+.unsettled-badge.open { background: rgba(224, 180, 74, .18); color: var(--wait); }
+
+.sample-cards { display: flex; flex-wrap: wrap; gap: 14px; margin: 12px 0; }
+.sample-card { flex: 1 1 320px; min-width: 300px; background: #10161d; border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+.sample-card h3 { margin: 0 0 8px; font-size: 14px; color: var(--text); }
+.sample-state { font-size: 12px; color: var(--muted); background: var(--panel); border: 1px dashed var(--line); border-radius: 6px; padding: 8px 10px; margin-bottom: 10px; word-break: break-all; }
+.control-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin-bottom: 8px; }
+.control-row label { min-width: 150px; flex: 1 1 150px; }
+.control-row input { min-width: 0; width: 100%; }
+.sample-action { align-self: flex-end; white-space: nowrap; }
+.sample-action.danger { border-color: rgba(239, 106, 106, .5); color: var(--bad); }
+.sample-action.danger:hover { border-color: var(--bad); background: rgba(239, 106, 106, .12); }
+
+.ledger { margin-top: 6px; }
+.ledger-totals { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.ledger-total { display: flex; align-items: baseline; gap: 10px; }
+.ledger-total .k { font-size: 12px; color: var(--muted); }
+.ledger-total strong { font-size: 24px; color: var(--ok); }
+.ledger-sub { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; }
+table.ledger-table { font-size: 13px; }
+table.ledger-table code { font-size: 11px; }
+

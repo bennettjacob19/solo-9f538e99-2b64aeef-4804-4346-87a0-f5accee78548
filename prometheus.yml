@@ -1,0 +1,21 @@
+# Optional: scrape the drill service's aggregated /metrics with Prometheus.
+#
+# Native run against the docker-compose published port:
+#   prometheus --config.file=prometheus.yml
+# then open http://localhost:9090 and query
+#   drill_confirmed_work_increment_total
+#   drill_round_unsettled
+#
+# If Prometheus itself runs inside the same Docker Compose network, change the
+# target to the drill service name:  targets: ["drill:8000"]
+global:
+  scrape_interval: 5s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: drill-work-ledger
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:8000"]
+        labels:
+          session: migration-drill

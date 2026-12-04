@@ -51,6 +51,60 @@
 </section>
 
 <section id="summary" class="summary"></section>
+
+<section class="work-panel">
+  <h2>样例业务量与已确认累计指标
+    <a class="metrics-link" href="/metrics" target="_blank" rel="noopener">查看 /metrics ↗</a>
+    <span id="unsettled-badge" class="unsettled-badge"></span>
+  </h2>
+  <p class="hint">
+    以下操作分别作用于迁移目标的<strong>旧样例</strong>与<strong>新样例</strong>进程，
+    <strong>保留现有轮次</strong>（不清空轮次、不改调度配置）。
+    “加数”推进样例回包里的 <code>demo_work_total</code>；“模拟进程重启”会换新的启动标识
+    <code>start_id</code> 并把计数归零；“延迟下一份回包”让该样例的下一次回包先快照取值、再等待。
+    演练服务的 <code>/metrics</code> 只统计<strong>已入账</strong>读数，按“分片 × 每次启动”求观测增长后汇成同一条累计指标
+    <code>drill_confirmed_work_increment_total</code>（按启动期拆分见 <code>drill_work_episode_increment</code>，
+    另有 <code>drill_round_unsettled</code> 标出是否还有未结轮）。
+  </p>
+  <div class="sample-cards" id="sample-cards">
+    <div class="sample-card" data-shard="old">
+      <h3>迁移目标 · 旧样例 <span class="pill old">old</span></h3>
+      <div class="sample-state" id="sample-state-old">样例状态读取中…</div>
+      <div class="control-row">
+        <label>本次加数
+          <input type="number" class="add-amount" min="1" step="1" value="1">
+        </label>
+        <button type="button" class="sample-action" data-action="add_work">给旧样例加数</button>
+      </div>
+      <div class="control-row">
+        <label>延迟下一份回包（毫秒）
+          <input type="number" class="delay-ms" min="0" step="100" value="1500">
+        </label>
+        <button type="button" class="sample-action" data-action="delay_next">延迟下一份回包</button>
+      </div>
+      <button type="button" class="sample-action danger" data-action="restart">模拟旧样例进程重启</button>
+    </div>
+    <div class="sample-card" data-shard="new">
+      <h3>迁移目标 · 新样例 <span class="pill new">new</span></h3>
+      <div class="sample-state" id="sample-state-new">样例状态读取中…</div>
+      <div class="control-row">
+        <label>本次加数
+          <input type="number" class="add-amount" min="1" step="1" value="1">
+        </label>
+        <button type="button" class="sample-action" data-action="add_work">给新样例加数</button>
+      </div>
+      <div class="control-row">
+        <label>延迟下一份回包（毫秒）
+          <input type="number" class="delay-ms" min="0" step="100" value="1500">
+        </label>
+        <button type="button" class="sample-action" data-action="delay_next">延迟下一份回包</button>
+      </div>
+      <button type="button" class="sample-action danger" data-action="restart">模拟新样例进程重启</button>
+    </div>
+  </div>
+  <div id="ledger" class="ledger"></div>
+</section>
+
 <section class="warnbox"><h2>值班提示</h2><ul id="warnings"></ul></section>
 
 <section class="table-wrap">

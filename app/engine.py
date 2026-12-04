@@ -30,6 +30,7 @@ Rules implemented here (they mirror the on-call runbook):
 """
 from __future__ import annotations
 
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -47,6 +48,10 @@ VALID_MODES = {"fast", "slow", "fail"}
 
 class ConfigError(ValueError):
     pass
+
+
+class SampleControlError(RuntimeError):
+    """The drill could not apply a control action to a sample target."""
 
 
 def _validate_config(old_last_round: int, cap: int, timeout_s: float,
@@ -137,6 +142,210 @@ class Round:
         return round((end - self.opened_at) * 1000, 1)
 
 
+def _prom_escape(value: str) -> str:
+    return (str(value).replace("\\", "\\\\").replace('"', '\\"')
+            .replace("\n", "\\n"))
+
+
+class WorkLedger:
+    """Confirmed ``demo_work_total`` increments built only from booked readings.
+
+    Readings are the samples the round engine actually admitted (status
+    ``admitted``); dropped, failed, timed-out and epoch-stale replies never
+    reach the ledger.
+
+    For each ``(shard, target, start_id)`` startup episode the source counter is
+    monotone, so the growth *observed during that startup* is
+    ``max(work) - min(work)`` over the booked readings of the episode:
+
+    * a single reading sets min == max and contributes a baseline only (0);
+    * readings may be booked out of source order -- a slow early snapshot can
+      be admitted after a fast later one -- and an early reading arriving late
+      only moves the min backwards, filling the missing increment;
+    * duplicate readings leave the extrema untouched, so nothing is counted
+      twice; episode growth and the summed total are monotone, i.e. the
+      exported cumulative can never regress;
+    * a simulated process restart mints a new ``start_id``: the old episode is
+      frozen and a fresh baseline episode begins, and the per-shard / grand
+      cumulative sums every episode instead of resetting.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._episodes: dict[tuple[str, str, str], dict] = {}
+        self.reading_count = 0
+
+    def record(self, shard: str, target: str, start_id: Optional[str],
+               work_total: Optional[float], *, round_no: Optional[int] = None,
+               seq: Optional[str] = None) -> Optional[dict]:
+        if start_id is None or work_total is None:
+            return None
+        work = int(work_total)
+        if work < 0:
+            return None
+        key = (shard, target, start_id)
+        with self._lock:
+            ep = self._episodes.get(key)
+            if ep is None:
+                ep = {
+                    "shard": shard,
+                    "target": target,
+                    "start_id": start_id,
+                    "min_work": work,
+                    "max_work": work,
+                    "readings": 0,
+                    "first_round": round_no,
+                    "last_round": round_no,
+                    "seqs": [],
+                }
+                self._episodes[key] = ep
+            ep["readings"] += 1
+            if work < ep["min_work"]:
+                ep["min_work"] = work
+            if work > ep["max_work"]:
+                ep["max_work"] = work
+            if round_no is not None:
+                if ep["first_round"] is None or round_no < ep["first_round"]:
+                    ep["first_round"] = round_no
+                if ep["last_round"] is None or round_no > ep["last_round"]:
+                    ep["last_round"] = round_no
+            if seq is not None and len(ep["seqs"]) < 32:
+                ep["seqs"].append(str(seq))
+            self.reading_count += 1
+            return self._episode_public_locked(ep)
+
+    @staticmethod
+    def _growth(ep: dict) -> int:
+        return ep["max_work"] - ep["min_work"]
+
+    @classmethod
+    def _episode_public_locked(cls, ep: dict) -> dict:
+        return {
+            "shard": ep["shard"],
+            "target": ep["target"],
+            "start_id": ep["start_id"],
+            "baseline_work": ep["min_work"],
+            "observed_min": ep["min_work"],
+            "observed_max": ep["max_work"],
+            "growth": cls._growth(ep),
+            "readings": ep["readings"],
+            "first_round": ep["first_round"],
+            "last_round": ep["last_round"],
+        }
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            episodes = [self._episode_public_locked(ep)
+                        for ep in self._episodes.values()]
+            reading_count = self.reading_count
+        episodes.sort(key=lambda e: (
+            e["shard"], e["target"], e["first_round"] is None,
+            e["first_round"] or 0, e["start_id"]))
+        by_st: dict[tuple[str, str], int] = {}
+        by_shard: dict[str, int] = {}
+        grand = 0
+        for ep in episodes:
+            growth = ep["growth"]
+            grand += growth
+            by_st[(ep["shard"], ep["target"])] = (
+                by_st.get((ep["shard"], ep["target"]), 0) + growth)
+            by_shard[ep["shard"]] = by_shard.get(ep["shard"], 0) + growth
+        return {
+            "confirmed_total": grand,
+            "by_shard": {OLD: by_shard.get(OLD, 0), NEW: by_shard.get(NEW, 0)},
+            "by_shard_target": {f"{s}/{t}": v for (s, t), v in by_st.items()},
+            "episodes": episodes,
+            "reading_count": reading_count,
+        }
+
+    def render_prometheus(self, unsettled: dict) -> str:
+        snap = self.snapshot()
+        episodes = snap["episodes"]
+        lines: list[str] = [
+            "# HELP drill_confirmed_work_increment_total "
+            "本场已确认的 demo_work_total 累计增量：仅含演练已入账读数，"
+            "按分片与启动标识分段计算增长后求和，跨重启单调不回退。",
+            "# TYPE drill_confirmed_work_increment_total counter",
+        ]
+        # One labeled series per scrape route plus the label-less grand total
+        # ("汇成同一条累计指标").  The unlabeled series is the sum of all
+        # labeled series; episode gauges below are its components.
+        route_keys = [(OLD, FIXED_TARGET), (OLD, MIGRATED_TARGET),
+                      (NEW, MIGRATED_TARGET)]
+        by_st = snap["by_shard_target"]
+        for shard, target in route_keys:
+            value = by_st.get(f"{shard}/{target}", 0)
+            lines.append(
+                'drill_confirmed_work_increment_total'
+                f'{{shard="{_prom_escape(shard)}",target="{_prom_escape(target)}"}} '
+                f"{value}")
+        lines.append(f"drill_confirmed_work_increment_total {snap['confirmed_total']}")
+
+        lines += [
+            "# HELP drill_work_episode_increment "
+            "每个分片每次启动期间由已入账读数观测到的增长（观测最大值减最小值；单读数为基线 0）。",
+            "# TYPE drill_work_episode_increment gauge",
+        ]
+        for ep in episodes:
+            labels = (
+                f'shard="{_prom_escape(ep["shard"])}",'
+                f'target="{_prom_escape(ep["target"])}",'
+                f'start_id="{_prom_escape(ep["start_id"])}"'
+            )
+            lines.append(f"drill_work_episode_increment{{{labels}}} {ep['growth']}")
+
+        lines += [
+            "# HELP drill_work_episode_readings 该启动期内已入账的读数份数。",
+            "# TYPE drill_work_episode_readings gauge",
+        ]
+        for ep in episodes:
+            labels = (
+                f'shard="{_prom_escape(ep["shard"])}",'
+                f'target="{_prom_escape(ep["target"])}",'
+                f'start_id="{_prom_escape(ep["start_id"])}"'
+            )
+            lines.append(f"drill_work_episode_readings{{{labels}}} {ep['readings']}")
+
+        lines += [
+            "# HELP drill_work_episode_observed_min 该启动期已入账读数中的最小 demo_work_total（基线）。",
+            "# TYPE drill_work_episode_observed_min gauge",
+        ]
+        for ep in episodes:
+            labels = (
+                f'shard="{_prom_escape(ep["shard"])}",'
+                f'target="{_prom_escape(ep["target"])}",'
+                f'start_id="{_prom_escape(ep["start_id"])}"'
+            )
+            lines.append(
+                f"drill_work_episode_observed_min{{{labels}}} {ep['observed_min']}")
+
+        lines += [
+            "# HELP drill_work_episode_observed_max 该启动期已入账读数中的最大 demo_work_total。",
+            "# TYPE drill_work_episode_observed_max gauge",
+        ]
+        for ep in episodes:
+            labels = (
+                f'shard="{_prom_escape(ep["shard"])}",'
+                f'target="{_prom_escape(ep["target"])}",'
+                f'start_id="{_prom_escape(ep["start_id"])}"'
+            )
+            lines.append(
+                f"drill_work_episode_observed_max{{{labels}}} {ep['observed_max']}")
+
+        lines += [
+            "# HELP drill_round_unsettled 是否还有未结轮：任一 Round 仍有在途请求时为 1，否则为 0。",
+            "# TYPE drill_round_unsettled gauge",
+            f"drill_round_unsettled {1 if unsettled.get('any') else 0}",
+            "# HELP drill_rounds_unsettled_rounds 仍有在途请求的轮次数。",
+            "# TYPE drill_rounds_unsettled_rounds gauge",
+            f"drill_rounds_unsettled_rounds {int(unsettled.get('rounds', 0))}",
+            "# HELP drill_scrape_attempts_in_flight 全部分片仍在等待回包的抓取尝试数。",
+            "# TYPE drill_scrape_attempts_in_flight gauge",
+            f"drill_scrape_attempts_in_flight {int(unsettled.get('attempts', 0))}",
+        ]
+        return "\n".join(lines) + "\n"
+
+
 class MigrationDrill:
     def __init__(self, old_url: str, new_url: str):
         self.old_url = old_url
@@ -149,6 +358,10 @@ class MigrationDrill:
             (OLD, MIGRATED_TARGET): old_url,
             (NEW, MIGRATED_TARGET): new_url,
         }
+        # Confirmed work-increment accounting is process-session scoped: it
+        # survives /api/config resets (which only clear the round table) so
+        # the Prometheus cumulative never regresses on reconfiguration.
+        self.ledger = WorkLedger()
         self._reset_locked()
 
     # -- state -----------------------------------------------------------
@@ -179,6 +392,69 @@ class MigrationDrill:
     def state(self) -> dict:
         with self._lock:
             return self._snapshot_locked()
+
+    # -- Prometheus / work accounting ------------------------------------
+    def _unsettled_locked(self) -> dict:
+        rounds_open = sum(1 for rnd in self.rounds if rnd.in_flight > 0)
+        attempts = sum(rnd.in_flight for rnd in self.rounds)
+        return {"any": rounds_open > 0, "rounds": rounds_open,
+                "attempts": attempts}
+
+    def metrics_snapshot(self) -> dict:
+        with self._lock:
+            unsettled = self._unsettled_locked()
+        return {"ledger": self.ledger.snapshot(), "unsettled": unsettled}
+
+    def metrics_text(self) -> str:
+        with self._lock:
+            unsettled = self._unsettled_locked()
+        return self.ledger.render_prometheus(unsettled)
+
+    # -- sample-target controls (forwarded to the real HTTP targets) ------
+    def _control_base(self, shard: str) -> str:
+        metric_url = self.routes[(shard, MIGRATED_TARGET)]
+        if metric_url.endswith("/metrics"):
+            return metric_url[: -len("/metrics")]
+        return metric_url.rstrip("/")
+
+    def sample_control(self, shard: str, action: str,
+                       target: str = MIGRATED_TARGET,
+                       amount: Optional[int] = None,
+                       ms: Optional[float] = None) -> dict:
+        if shard not in (OLD, NEW):
+            raise ConfigError(f"shard 必须是 {OLD} 或 {NEW}")
+        payload: dict = {"action": action, "target": target}
+        if amount is not None:
+            payload["amount"] = amount
+        if ms is not None:
+            payload["ms"] = ms
+        url = self._control_base(shard) + "/control"
+        try:
+            resp = requests.post(url, json=payload, timeout=5.0)
+        except requests.RequestException as exc:
+            raise SampleControlError(
+                f"无法连接样例目标 {url}：{exc.__class__.__name__}") from exc
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+        if resp.status_code != 200 or not body.get("ok"):
+            raise SampleControlError(
+                body.get("error") or f"样例目标控制失败（HTTP {resp.status_code}）")
+        return body
+
+    def sample_states(self) -> dict:
+        result = {}
+        for shard in (OLD, NEW):
+            url = self._control_base(shard) + "/state"
+            try:
+                resp = requests.get(url, timeout=5.0)
+                resp.raise_for_status()
+                result[shard] = resp.json()
+            except (requests.RequestException, ValueError) as exc:
+                raise SampleControlError(
+                    f"无法读取 {shard} 样例状态 {url}：{exc.__class__.__name__}") from exc
+        return result
 
     # -- rounds ----------------------------------------------------------
     def open_round(self) -> dict:
@@ -363,10 +639,21 @@ class MigrationDrill:
             "shard": attempt.shard,
             "seq": parsed.get("seq"),
             "value": parsed.get("value"),
+            "work_total": parsed.get("work_total"),
+            "start_id": parsed.get("start_id"),
             "served_at": parsed.get("served_at"),
             "source": f"{attempt.shard}#{parsed.get('seq')}",
             "round": rnd.number,
         }
+        # Only booked (admitted) readings feed the confirmed cumulative
+        # increment.  The ledger is order-independent per startup episode, so
+        # a slow early reading admitted after a fast later one still fills
+        # the missing growth instead of being ignored.
+        self.ledger.record(
+            attempt.shard, attempt.target,
+            parsed.get("start_id"), parsed.get("work_total"),
+            round_no=attempt.round_no, seq=parsed.get("seq"),
+        )
 
     # -- snapshot --------------------------------------------------------
     def _snapshot_locked(self) -> dict:
@@ -474,6 +761,8 @@ class MigrationDrill:
             "takeover_events": list(self.takeover_events),
             "rounds": rounds,
             "totals": totals,
+            "work_ledger": self.ledger.snapshot(),
+            "unsettled": self._unsettled_locked(),
             "diagnostics": {
                 "old_last_send_round": old_last_sent,
                 "missing_rounds": {
@@ -484,35 +773,52 @@ class MigrationDrill:
         }
 
 
+_SAMPLE_LINE_RE = re.compile(
+    r'^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)'
+    r'(?:\{(?P<labels>[^}]*)\})?'
+    r'\s+(?P<value>[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*$'
+)
+
+
+def _parse_labels(text: str) -> dict:
+    labels: dict[str, str] = {}
+    for pair in text.split(","):
+        pair = pair.strip()
+        if not pair:
+            continue
+        key, _, value = pair.partition("=")
+        labels[key.strip()] = value.strip().strip('"')
+    return labels
+
+
 def parse_sample(text: str, shard: str, target: str) -> Optional[dict]:
     """Parse a Prometheus exposition and verify shard + target labels.
 
     Returns the sample dict only if the body is a valid exposition containing
     ``demo_seq`` whose ``shard``/``target`` labels match the request, so a
-    wrong or fabricated body cannot be admitted.
+    wrong or fabricated body cannot be admitted.  When the exposition carries
+    ``demo_work_total`` with a ``start_id`` label (the drill sample targets
+    always do), both are returned together -- they are parsed from the same
+    response, never from separate fetches.
     """
     seq = None
     value = None
     served_at = None
+    work_total: Optional[float] = None
+    start_id: Optional[str] = None
     seen_seq = False
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        try:
-            metric, rest = line.split(None, 1)
-            val = float(rest.split()[0])
-        except (ValueError, IndexError):
+        match = _SAMPLE_LINE_RE.match(line)
+        if match is None:
             return None
-        if "{" not in metric or not metric.endswith("}"):
-            return None
-        name, labels_text = metric.split("{", 1)
-        labels = {}
-        for pair in labels_text[:-1].split(","):
-            if not pair:
-                continue
-            k, _, v = pair.partition("=")
-            labels[k.strip()] = v.strip().strip('"')
+        name = match.group("name")
+        labels = _parse_labels(match.group("labels") or "")
+        val = float(match.group("value"))
+        # Every sample line emitted by the drill targets carries the
+        # shard/target identity; a body with mismatched labels is rejected.
         if labels.get("shard") != shard or labels.get("target") != target:
             return None
         if name == "demo_seq":
@@ -521,6 +827,15 @@ def parse_sample(text: str, shard: str, target: str) -> Optional[dict]:
             value = val
         elif name == "demo_served_at":
             served_at = val
+        elif name == "demo_work_total":
+            work_total = val
+            start_id = labels.get("start_id")
     if not seen_seq or seq is None:
         return None
-    return {"seq": seq, "value": value, "served_at": served_at}
+    return {
+        "seq": seq,
+        "value": value,
+        "served_at": served_at,
+        "work_total": work_total,
+        "start_id": start_id,
+    }
